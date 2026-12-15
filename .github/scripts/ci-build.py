@@ -23,18 +23,16 @@ TOKEN = os.environ["GITHUB_TOKEN"]
 ASSET_NAME = re.compile(r"[0-9]+-[0-9]+-[a-z0-9-]+\.tar")
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
-def call(method, url, body=None, headers=None, authorised=True):
-    # A 302 is raised as an HTTPError that holds its Location.
-    sent = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", **(headers or {})}
-    if authorised:
-        sent["Authorization"] = f"Bearer {TOKEN}"
+def call(method, url, body=None, headers=None):
+    sent = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        **(headers or {}),
+    }
     request = urllib.request.Request(url, data=body, method=method, headers=sent)
-    opener = urllib.request.build_opener(NoRedirect)
+    # urllib does not pass this header on when it follows a redirect, so a signed download link never gets the token.
+    request.add_unredirected_header("Authorization", f"Bearer {TOKEN}")
+    opener = urllib.request.build_opener()
     # Only reads are retried: a retried upload could leave a half-written asset of the same name.
     for delay in (5, 15, 45) if method == "GET" else ():
         try:
@@ -42,22 +40,18 @@ def call(method, url, body=None, headers=None, authorised=True):
         except urllib.error.HTTPError as error:
             if error.code not in (429, 500, 502, 503, 504):
                 raise
-            print(f"retrying {method} {url.split('?')[0]} in {delay}s: {error.code}", file=sys.stderr)
+            print(
+                f"retrying {method} {url.split('?')[0]} in {delay}s: {error.code}",
+                file=sys.stderr,
+            )
         except OSError as error:
             # Without the query, as a signed download link must not reach the log.
-            print(f"retrying {method} {url.split('?')[0]} in {delay}s: {error}", file=sys.stderr)
+            print(
+                f"retrying {method} {url.split('?')[0]} in {delay}s: {error}",
+                file=sys.stderr,
+            )
         time.sleep(delay)
     return opener.open(request, timeout=600)
-
-
-def fetch(url, headers=None):
-    # GitHub answers a download either itself or with a redirect to a signed link, which refuses the API token.
-    try:
-        return call("GET", url, headers=headers)
-    except urllib.error.HTTPError as error:
-        if error.code != 302:
-            raise
-        return call("GET", error.headers["Location"], authorised=False)
 
 
 def delete(path):
@@ -75,7 +69,12 @@ def created(item):
 
 def api(method, path, payload=None):
     body = None if payload is None else json.dumps(payload).encode()
-    with call(method, f"https://api.github.com{path}", body, {"Content-Type": "application/json"}) as response:
+    with call(
+        method,
+        f"https://api.github.com{path}",
+        body,
+        {"Content-Type": "application/json"},
+    ) as response:
         raw = response.read()
     return json.loads(raw) if raw else None
 
@@ -84,7 +83,13 @@ def drafts():
     found = []
     for page in range(1, 100):
         batch = api("GET", f"/repos/{REPO}/releases?per_page=100&page={page}")
-        found += [r for r in batch if r["draft"] and r["name"] == TAG and r["author"]["login"] == "github-actions[bot]"]
+        found += [
+            r
+            for r in batch
+            if r["draft"]
+            and r["name"] == TAG
+            and r["author"]["login"] == "github-actions[bot]"
+        ]
         if len(batch) < 100:
             return sorted(found, key=lambda r: r["id"])
     sys.exit(f"{REPO} has too many releases to find the {TAG} draft")
@@ -109,7 +114,7 @@ def release():
     # The list shows a new release only after a few seconds.
     for delay in (1, 2, 4, 8, 16, 32):
         found = drafts()
-        if any(r["id"] == made['id'] for r in found):
+        if any(r["id"] == made["id"] for r in found):
             break
         time.sleep(delay)
     else:
@@ -139,7 +144,9 @@ def upload(name, paths, optional):
         print(f"::warning::{name}: no {path}")
     if not found:
         return
-    asset = f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}-{name}.tar"
+    asset = (
+        f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}-{name}.tar"
+    )
     archive = os.path.join(os.environ["RUNNER_TEMP"], asset)
     with tarfile.open(archive, "w") as tar:
         for path in found:
@@ -147,18 +154,40 @@ def upload(name, paths, optional):
     digest = sha256(archive)
     target = release()
     query = urllib.parse.urlencode({"name": asset})
-    with open(archive, "rb") as file:
-        response = call(
-            "POST",
-            f"https://uploads.github.com/repos/{REPO}/releases/{target['id']}/assets?{query}",
-            file,
-            {"Content-Type": "application/x-tar", "Content-Length": str(os.path.getsize(archive))},
-        )
+    for delay in (5, 15, 45, 0):
+        try:
+            with open(archive, "rb") as file:
+                response = call(
+                    "POST",
+                    f"https://uploads.github.com/repos/{REPO}/releases/{target['id']}/assets?{query}",
+                    file,
+                    {
+                        "Content-Type": "application/x-tar",
+                        "Content-Length": str(os.path.getsize(archive)),
+                    },
+                )
+            break
+        except OSError as error:
+            if not delay or (
+                isinstance(error, urllib.error.HTTPError)
+                and error.code not in (500, 502, 503, 504)
+            ):
+                raise
+            print(
+                f"retrying the upload of {asset} in {delay}s: {error}", file=sys.stderr
+            )
+            time.sleep(delay)
+            # A dropped upload can leave a half-written asset of this name, which would refuse the next try.
+            for old in assets_of(target["id"]):
+                if old["name"] == asset:
+                    delete(f"/repos/{REPO}/releases/assets/{old['id']}")
     with response:
         uploaded = json.loads(response.read())
     os.remove(archive)
     if uploaded["name"] != asset or uploaded.get("digest") != f"sha256:{digest}":
-        sys.exit(f"GitHub stored {uploaded['name']} as {uploaded.get('digest')}, not sha256:{digest}")
+        sys.exit(
+            f"GitHub stored {uploaded['name']} as {uploaded.get('digest')}, not sha256:{digest}"
+        )
     # The deployer and the release broker (small_marvel_ci_cd) accept the asset only if the run's log has this line.
     print(f"ci-build {asset} {uploaded['id']} sha256:{digest}")
     if "GITHUB_OUTPUT" in os.environ:
@@ -167,22 +196,34 @@ def upload(name, paths, optional):
     prune()
 
 
+def assets_of(release_id):
+    found = []
+    for page in range(1, 100):
+        batch = api(
+            "GET",
+            f"/repos/{REPO}/releases/{release_id}/assets?per_page=100&page={page}",
+        )
+        found += batch
+        if len(batch) < 100:
+            break
+    return found
+
+
 def prune():
     now = datetime.now(timezone.utc)
     found = drafts()
     for draft in found:
-        assets = []
-        for page in range(1, 100):
-            batch = api("GET", f"/repos/{REPO}/releases/{draft['id']}/assets?per_page=100&page={page}")
-            assets += batch
-            if len(batch) < 100:
-                break
+        assets = assets_of(draft["id"])
         old = [asset for asset in assets if created(asset) < now - timedelta(days=7)]
         for asset in old:
             delete(f"/repos/{REPO}/releases/assets/{asset['id']}")
             print(f"removed {asset['name']}, uploaded {asset['created_at']}")
         # A second draft from a creation race goes once it is empty and a day old, when no job still uploads to it.
-        if draft is not found[0] and len(old) == len(assets) and created(draft) < now - timedelta(days=1):
+        if (
+            draft is not found[0]
+            and len(old) == len(assets)
+            and created(draft) < now - timedelta(days=1)
+        ):
             delete(f"/repos/{REPO}/releases/{draft['id']}")
             print(f"removed the extra {TAG} draft {draft['id']}")
 
@@ -190,17 +231,25 @@ def prune():
 def logged_builds():
     # Each upload line this run's finished jobs printed: another workflow can add or swap assets on the draft, but cannot write this run's logs.
     run = os.environ["GITHUB_RUN_ID"]
-    line = re.compile(rf"ci-build ({run}-([0-9]+)-([a-z0-9-]+)\.tar) ([0-9]+) sha256:([0-9a-f]{{64}})$")
+    line = re.compile(
+        rf"ci-build ({run}-([0-9]+)-([a-z0-9-]+)\.tar) ([0-9]+) sha256:([0-9a-f]{{64}})$"
+    )
     found = []
     unread = 0
     for page in range(1, 100):
-        jobs = api("GET", f"/repos/{REPO}/actions/runs/{run}/jobs?filter=all&per_page=100&page={page}")["jobs"]
+        jobs = api(
+            "GET",
+            f"/repos/{REPO}/actions/runs/{run}/jobs?filter=all&per_page=100&page={page}",
+        )["jobs"]
         for job in jobs:
             # Only a job that succeeded is needed by a later one; jobs that never started have no log at all.
             if job["conclusion"] != "success":
                 continue
             try:
-                response = fetch(f"https://api.github.com/repos/{REPO}/actions/jobs/{job['id']}/logs")
+                response = call(
+                    "GET",
+                    f"https://api.github.com/repos/{REPO}/actions/jobs/{job['id']}/logs",
+                )
             except urllib.error.HTTPError as error:
                 if error.code != 404:
                     raise
@@ -223,12 +272,18 @@ def assets_of_run(pattern):
         newest = {}
         for attempt, name, asset_id, digest in found:
             if fnmatch.fnmatchcase(name, pattern):
-                newest[name] = max(newest.get(name, (0, 0, "")), (attempt, asset_id, digest))
+                newest[name] = max(
+                    newest.get(name, (0, 0, "")), (attempt, asset_id, digest)
+                )
         if newest and not unread:
             break
         time.sleep(delay)
     else:
-        sys.exit(f"{unread} finished jobs of this run have no log yet" if unread else f"no finished job of this run uploaded anything named {pattern}")
+        sys.exit(
+            f"{unread} finished jobs of this run have no log yet"
+            if unread
+            else f"no finished job of this run uploaded anything named {pattern}"
+        )
     return [(asset_id, digest) for _, asset_id, digest in newest.values()]
 
 
@@ -237,11 +292,13 @@ def download_one(asset_id, folder, digest=None):
     if not ASSET_NAME.fullmatch(meta["name"]):
         sys.exit(f"asset {asset_id} is {meta['name']}, not a CI build")
     if digest and meta["digest"] != f"sha256:{digest}":
-        sys.exit(f"{meta['name']} is {meta['digest']} on GitHub, not the sha256:{digest} its upload logged")
+        sys.exit(
+            f"{meta['name']} is {meta['digest']} on GitHub, not the sha256:{digest} its upload logged"
+        )
     archive = os.path.join(os.environ["RUNNER_TEMP"], meta["name"])
-    with fetch(meta["url"], {"Accept": "application/octet-stream"}) as response, open(archive, "wb") as file:
-        for chunk in iter(lambda: response.read(1 << 20), b""):
-            file.write(chunk)
+    response = call("GET", meta["url"], headers={"Accept": "application/octet-stream"})
+    with response, open(archive, "wb") as file:
+        file.writelines(iter(lambda: response.read(1 << 20), b""))
     if f"sha256:{sha256(archive)}" != meta["digest"]:
         sys.exit(f"{meta['name']} does not hash to GitHub's {meta['digest']}")
     os.makedirs(folder, exist_ok=True)
@@ -253,7 +310,9 @@ def download(asset, folder):
     if not asset:
         sys.exit("no build to download: the uploading job set no asset output")
     # An id comes from the uploading job's output; a name or pattern is checked against this run's logs.
-    for asset_id, digest in [(asset, None)] if asset.isdigit() else assets_of_run(asset):
+    for asset_id, digest in (
+        [(asset, None)] if asset.isdigit() else assets_of_run(asset)
+    ):
         download_one(asset_id, folder, digest)
 
 
